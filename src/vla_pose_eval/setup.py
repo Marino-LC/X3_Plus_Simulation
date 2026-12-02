@@ -14,7 +14,7 @@ setup(
         ('share/' + package_name + '/config', glob('config/*.yaml')),
         ('share/' + package_name + '/launch', glob('launch/*.launch.py')),
     ],
-    install_requires=['setuptools', 'numpy', 'PyYAML'],
+    install_requires=['setuptools', 'numpy', 'PyYAML','torch'],
     zip_safe=True,
     maintainer='robousr',
     maintainer_email='tareas2inge@gmail.com',
