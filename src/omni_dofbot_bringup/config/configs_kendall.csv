@@ -1,0 +1,14 @@
+# kp,ki,kd,nombre — configuraciones para comparar rankings entre simuladores
+# (Kendall tau). Con n configuraciones tau cambia en pasos de 2/(n(n-1)/2):
+# con 3 solo vale ±1/3 o ±1. Se recomiendan al menos 8.
+kp,ki,kd,nombre
+0.8,0.06,0.5,fabricante
+1.275,0.495,0.899,humo_mujoco
+0.0,0.495,0.899,sin_kp
+2.0,0.495,0.899,kp2
+3.5,0.495,0.899,kp3.5
+5.0,0.495,0.899,kp5
+0.0,0.06,0.5,ki_bajo_sin_kp
+3.0,0.06,0.5,ki_bajo_kp3
+2.0,0.9,0.2,ki_alto
+1.0,0.25,1.6,kd_alto

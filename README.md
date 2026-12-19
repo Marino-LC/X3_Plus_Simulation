@@ -18,7 +18,7 @@ La especificación de partida es la guía
 resume esas especificaciones tal como quedaron implementadas y da los protocolos
 para ejecutarlas.
 
-## Estado (27 nov 2026, MuJoCo 4.0.1, ROS 2 Jazzy, Gazebo Harmonic)
+## Estado (19 dic 2026, ROS 2 Jazzy, Gazebo Harmonic)
 
 | Parte | Estado |
 |---|---|
@@ -196,8 +196,11 @@ Diferencias que **no** se pueden igualar (hay que tenerlas en cuenta al comparar
 - **Motor de física y contacto.** MuJoCo con cono elíptico e `impratio = 10`;
   Gazebo Harmonic con DART. Las fricciones se combinan con el mínimo de las dos
   superficies, por eso rodillo y piso llevan el mismo μ.
-- **Ground truth.** `/ground_truth/odom` solo existe en MuJoCo; la comparación
-  directa se hace con `/odom`.
+- **Ground truth.** `/ground_truth/odom` existe en los dos: en MuJoCo lo publica
+  `mujoco_bridge_node`; en Gazebo, el plugin `OdometryPublisher`
+  (`omni_dofbot_controllers.xacro`) más un puente en
+  `omni_dofbot_controller.launch.py` (19 dic, **sin probar en Gazebo**; ver
+  «Verificar el ground truth en Gazebo»).
 
 ### Comparación de la batería P1–P4
 
@@ -263,6 +266,169 @@ ros2 run omni_dofbot_bringup ag_motion_tests.py
 Las salidas (`ag_results.json`, `.png`, `.html`) se escriben en el directorio
 desde el que se lanzó el AG, igual en los dos simuladores. Los detalles del AG
 (pruebas, costo, rondas) están en `src/omni_dofbot_bringup/README.md`.
+
+## Protocolo de comparación Gazebo–MuJoCo (revisión del 19 dic)
+
+### Respuesta a los puntos de la revisión
+
+1. **Una sola semilla por simulador.** Es correcto: hasta ahora cada simulador
+   tenía una corrida, y además el AG no fijaba la semilla de `random`, así que ni
+   siquiera era repetible. Ahora `SEED` (o la variable `AG_SEED`) la fija, y queda
+   guardada en el JSON. Para MuJoCo, `run_ag_mujoco.py --seeds 1 2 3 4 5` corre
+   las 5 y resume media ± desviación. Mientras no haya ≥ 5 semillas por
+   simulador, la conclusión del costo plano es preliminar.
+2. **vx de P1 y vy de P4 idénticas.** Es correcto: el AG grababa `/odom`, que es
+   la cinemática directa de los encoders, y no ve el deslizamiento de los
+   rodillos. Ahora el AG también se suscribe a `/ground_truth/odom` y guarda la
+   velocidad real del chasis (`vx_gt`, `vy_gt`, `wz_gt`) en cada segmento.
+   `v_real/v_cmd` en régimen sale en el JSON con las dos fuentes (`"gt"` y
+   `"odom"`), en cada evaluación (`individuals[*].slip`) y en la corrida grabada
+   (`best.slip`). Las gráficas de P1 y P4 muestran las dos curvas. La razón
+   `v_y,real/v_y,cmd` del reporte debe salir de `"gt"`. Ejemplo en MuJoCo, AG de
+   humo, semilla 3: P4 da 0.998 con ground truth y 1.015 con `/odom`.
+3. **Cómo corrió MuJoCo.** Hay dos maneras y no son equivalentes:
+   - **Sin ROS 2 (paso fijo)**, con `run_ag_mujoco.py`. Corre el mismo AG con un
+     ROS simulado dentro del proceso. No hay RTF: nunca se descarta una
+     evaluación y en el log todas dicen `RTF=1.00`. Deja `ag_log.txt` en la
+     carpeta de salida.
+   - **Con ROS 2 real**, con `mujoco_ag.launch.py` y
+     `ros2 run omni_dofbot_bringup ag_motion_tests.py`. Corre en tiempo real y
+     con el mismo filtro de RTF que Gazebo.
+
+   **No sé cuál usaron en la corrida del borrador.** El JSON viejo no lo dice.
+   Para comprobarlo, revisen el log: si todas las evaluaciones dicen
+   `RTF=1.00 (min 1.00)` y hay un `ag_log.txt`, fue sin ROS 2. Desde ahora el
+   JSON lo guarda en `entorno.modo` (`"lockstep"` o `"ros2"`) y
+   `entorno.simulador`. El número de evaluaciones que Gazebo descartó por RTF
+   está en `recursos.evaluaciones` (`descartadas_por_rtf` y
+   `repetidas_por_rtf`). En el JSON viejo solo está la lista `discarded_rtf`
+   (descartadas); las repeticiones solo aparecen en la terminal
+   (`[RTF] ... evaluación descartada, intento`).
+4. **Datos de configuración.** El JSON ahora guarda población, generaciones,
+   rondas, semilla y versiones (Python, DEAP, MuJoCo o Gazebo, ROS). Los fijos
+   están en la tabla de abajo. Sobre Kendall τ: con 3 configuraciones solo puede
+   valer ±1/3 o ±1, e incluso τ = 1 tiene p = 0.33. `config/configs_kendall.csv`
+   trae 10 configuraciones (45 pares, pasos de 0.044) y
+   `analizar_resultados.py kendall` calcula τ-b con su p exacta.
+
+**Hay que volver a correr.** Los JSON anteriores no tienen ground truth, ni
+semilla, ni modo, ni recursos. Para que las corridas sean comparables, los dos
+simuladores deben usar esta misma versión del AG. Antes decidan si activan
+`W_VEL`: cambia la escala del fitness.
+
+### Qué guarda ahora `ag_results.json`
+
+| Bloque | Contenido |
+|---|---|
+| `entorno` | simulador (`mujoco`/`gazebo`), modo (`lockstep`/`ros2`), semilla, versiones de Python, DEAP, MuJoCo o Gazebo, `ROS_DISTRO`, sistema operativo |
+| `recursos` | tiempo total de simulación y de pared, RTF global, CPU del proceso del AG, CPU y RAM del sistema (media y máximo, cada 2 s), modelo de CPU, núcleos, RAM total, evaluaciones válidas / repetidas / descartadas por RTF, segundos por evaluación |
+| `config` | población, generaciones, rondas, rangos, pesos, `W_VEL`, `CTRL_DT`, tolerancias, semilla |
+| `best` | ganancias, fitness, costos de la corrida grabada (`record_costs`) y `slip` |
+| `individuals` | todas las evaluaciones: ganancias, P1–P4, fitness, RTF, reintentos y `slip` |
+| `best_run` | series de tiempo de la corrida grabada, ahora con `vx_gt`, `vy_gt`, `wz_gt`, `x_gt`, `y_gt`, `yaw_gt` |
+
+En ROS 2 el simulador corre en otro proceso. Por eso, además de la CPU del
+proceso del AG, se mide la del sistema completo: para que sea comparable, corran
+sin otras cargas. La terminal también muestra al final:
+
+```
+Tiempo de simulación total: 596.0 s | pared: 60.1 s | RTF global: 9.91 | CPU del proceso AG: 59.6 s
+Evaluaciones válidas: 20 | repetidas por RTF: 0 | descartadas por RTF: 0
+v_y,real/v_y,cmd (P4, ground truth): 0.998 | con /odom: 1.015
+```
+
+### Datos de configuración
+
+| | Gazebo | MuJoCo |
+|---|---|---|
+| Población / generaciones por ronda / rondas máx. | 35 / 30 / 10 (`POP_SIZE`, `N_GEN`, `MAX_ROUNDS`; las rondas corridas quedan en `rounds`) | igual |
+| Colisión de los rodillos | malla `RODILLO.stl` (36 rodillos) | elipsoide 8.0 × 8.0 × 24.2 mm (36 rodillos) |
+| Colisión del chasis y del piso | malla del URDF / caja 2.42 × 2.42 m | caja 0.30 × 0.15 × 0.06 m / plano |
+| Fricción rodillo-piso | μ = μ2 = 0.68 | μ = 0.68 (cono elíptico, `impratio = 10`) |
+| Motor de física | Gazebo Harmonic con DART (confirmen en el log de `gz sim`; el `.world` declara `type="ode"`) | MuJoCo, `implicitfast`, paso 1 ms |
+| Versión | `entorno.gazebo` en el JSON (`gz sim --versions`) | `entorno.mujoco` en el JSON (aquí: 4.2.0) |
+
+### Correr el protocolo
+
+**MuJoCo sin ROS 2.** Son 5 semillas, 4 a la vez. En esta máquina una
+evaluación tarda ~3 s de pared por núcleo, y una ronda (~785 evaluaciones)
+~40 min por semilla:
+
+```bash
+cd src/omni_dofbot_mujoco/scripts
+```
+
+```bash
+python3 run_ag_mujoco.py --seeds 1 2 3 4 5 --jobs 4 --out resultados_mujoco
+```
+
+Deja `resultados_mujoco/seed_N/` (JSON, gráficas, log y salida de terminal) y
+`resultados_mujoco/resumen_semillas.md/.csv/.json`.
+
+**Gazebo o MuJoCo con ROS 2.** Una corrida por semilla. El AG escribe en la
+carpeta desde la que se lanza. Con la terminal 1 corriendo el simulador:
+
+```bash
+mkdir -p resultados_gazebo/seed_1 && cd resultados_gazebo/seed_1
+```
+
+```bash
+AG_SEED=1 ros2 run omni_dofbot_bringup ag_motion_tests.py
+```
+
+Repitan con las semillas 2 a 5. Recuerden que en Gazebo el RTF suele quedar
+debajo de `RTF_MIN` (ver «Gazebo: factor de tiempo real»).
+
+**Resumen de semillas**, para cualquier simulador o los dos juntos:
+
+```bash
+python3 src/omni_dofbot_mujoco/scripts/analizar_resultados.py semillas resultados_gazebo resultados_mujoco --out resumen_semillas
+```
+
+**Kendall τ con 10 configuraciones**, 5 repeticiones cada una. En MuJoCo:
+
+```bash
+python3 run_ag_mujoco.py --configs ../../omni_dofbot_bringup/config/configs_kendall.csv --reps 5 --seed 1 --out configs_mujoco
+```
+
+En Gazebo (escribe `ag_configs.json`):
+
+```bash
+AG_CONFIGS=$(ros2 pkg prefix omni_dofbot_bringup)/share/omni_dofbot_bringup/config/configs_kendall.csv AG_REPS=5 ros2 run omni_dofbot_bringup ag_motion_tests.py
+```
+
+Luego:
+
+```bash
+python3 src/omni_dofbot_mujoco/scripts/analizar_resultados.py kendall resultados_gazebo_configs/ag_configs.json configs_mujoco/ag_configs.json
+```
+
+Antes de cada batería se espera un tiempo aleatorio menor a `CTRL_DT`, para que
+las repeticiones varíen la fase de los relojes como pasa en ROS 2. Sin eso, en
+paso fijo darían el mismo resultado.
+
+### Verificar el ground truth en Gazebo
+
+El plugin y su puente no se probaron con Gazebo. Con `gazebo_ag.launch.py`
+corriendo:
+
+```bash
+ros2 topic hz /ground_truth/odom
+```
+
+```bash
+ros2 topic pub -r 10 /cmd_vel geometry_msgs/msg/Twist "{linear: {y: 0.2}}"
+```
+
+```bash
+ros2 topic echo /ground_truth/odom --field twist.twist.linear
+```
+
+Con el robot girado 90° y moviéndose en lateral, `linear.y` debe acercarse a 0.2
+y `linear.x` quedar cerca de 0. Eso confirma que la velocidad viene en el marco
+del robot, como en MuJoCo. Si sale en el marco del mundo (`x` ≈ −0.2), avísenme
+para rotarla en el AG. Si el tópico no aparece, el AG avisa al final
+(`No llegó /ground_truth/odom`) y las razones `"gt"` quedan en `null`.
 
 ### Interfaces ROS 2 del puente
 

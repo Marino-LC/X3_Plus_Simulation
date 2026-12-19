@@ -15,7 +15,7 @@ find_package(control_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 
 install(
-  DIRECTORY launch rviz world
+  DIRECTORY launch rviz world config
   DESTINATION share/${PROJECT_NAME}/
 )
 

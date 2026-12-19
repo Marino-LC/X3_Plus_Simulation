@@ -114,9 +114,28 @@ CHANGELOG respecto a la versión anterior (documentado para la tesis)
    c) Término opcional W_VEL de seguimiento de velocidad (0.0 = costo original).
       El costo original no castiga la oscilación de velocidad, por eso Kp
       apenas influye en el fitness.
+
+11. REPETIBILIDAD, GROUND TRUTH Y RECURSOS:
+   a) SEED / AG_SEED fija la semilla de random (protocolo: >= 5 por simulador).
+   b) Se suscribe a GT_TOPIC (/ground_truth/odom). /odom sale de los encoders
+      y no ve el deslizamiento: por eso vx de P1 y vy de P4 salían idénticas.
+      SegmentLog guarda también la velocidad y pose reales, y cada evaluación
+      guarda v_real/v_cmd en régimen con /odom y con ground truth ("slip").
+      La volcadura se detecta también con el roll/pitch del ground truth.
+   c) El JSON incluye "entorno" (simulador, modo ros2/lockstep, semilla,
+      versiones), "recursos" (tiempo total de simulación y de pared, RTF, CPU,
+      RAM, evaluaciones válidas/repetidas/descartadas por RTF) e
+      "individuals" (todas las evaluaciones).
+   d) CONFIGS_CSV / AG_CONFIGS: evalúa una lista fija de configuraciones
+      CONFIG_REPS veces (ag_configs.json), para comparar rankings entre
+      simuladores con más configuraciones.
 """
 
 import math, time, threading, subprocess, random, json, os, webbrowser
+import sys, platform, resource
+# Reloj y hilos de PARED (CHANGELOG #11): los usa solo la medición de recursos.
+# El modo en paso fijo reemplaza `time`/`threading` de este módulo, no estos.
+import time as _wall_time, threading as _wall_threading
 from dataclasses import dataclass, field
 from typing import List
 
@@ -221,6 +240,28 @@ W_VEL        = 0.0
 VEL_RMS_REF  = 0.04   # m/s   (10 % de VX_REF) — P1, P3, P4
 WZ_RMS_REF   = 0.10   # rad/s (10 % de WZ_REF) — P2
 
+# CHANGELOG #11 — repetibilidad, ground truth y recursos.
+# SEED: semilla de `random` (población, cruza y mutación de DEAP). None = sin
+#   fijar. También con la variable de entorno AG_SEED. El protocolo pide al
+#   menos 5 semillas por simulador.
+SEED = None
+# GT_TOPIC: pose y velocidad REALES del chasis (velocidades en el marco del
+#   robot). MuJoCo: lo publica mujoco_bridge_node. Gazebo: OdometryPublisher
+#   (omni_dofbot_controllers.xacro) + puente en omni_dofbot_controller.launch.py.
+#   /odom viene de los encoders y NO ve el deslizamiento de los rodillos; las
+#   razones v_real/v_cmd del JSON salen de aquí ("gt") y, para comparar, de
+#   /odom ("odom"). Si no llega, quedan en null.
+GT_TOPIC = "/ground_truth/odom"
+# MODO: cómo corre el AG; se guarda en el JSON. "ros2" = ROS 2 real (Gazebo o
+#   mujoco_bridge_node). run_ag_mujoco.py lo cambia a "lockstep".
+MODO = "ros2"
+# CONFIGS_CSV: CSV con kp,ki,kd[,nombre] -> en vez del AG, evalúa esas
+#   configuraciones CONFIG_REPS veces cada una (para comparar rankings entre
+#   simuladores con más de 3 configuraciones). Variables AG_CONFIGS y AG_REPS.
+CONFIGS_CSV = None
+CONFIG_REPS = 1
+OUT_CONFIGS = "ag_configs.json"
+
 # ── Brazo Dofbot — coreografía determinista ───────────────────────────────────
 ARM_JOINTS = ["arm_joint_01","arm_joint_02","arm_joint_03",
               "arm_joint_04","arm_joint_05"]
@@ -269,6 +310,13 @@ class SegmentLog:
     x_real:   List[float] = field(default_factory=list)
     y_real:   List[float] = field(default_factory=list)
     yaw_real: List[float] = field(default_factory=list)
+    # CHANGELOG #11 — ground truth (NaN si no llega GT_TOPIC)
+    vx_gt:    List[float] = field(default_factory=list)
+    vy_gt:    List[float] = field(default_factory=list)
+    wz_gt:    List[float] = field(default_factory=list)
+    x_gt:     List[float] = field(default_factory=list)
+    y_gt:     List[float] = field(default_factory=list)
+    yaw_gt:   List[float] = field(default_factory=list)
 
 @dataclass
 class IndividualLog:
@@ -284,6 +332,7 @@ class IndividualLog:
     rtf_min: float = float('nan')
     retries: int = 0
     round: int = 1
+    slip: dict = field(default_factory=dict)   # CHANGELOG #11 — v_real/v_cmd por prueba
 
 @dataclass
 class GenLog:
@@ -408,12 +457,19 @@ class AGMotionEvaluator(Node):
         self._itae_target  = Pose2D()
         self._verr = [0.0, 0.0, 0.0]   # ∫|Δv|²dt, ∫Δwz²dt, ∫dt del segmento (CHANGELOG #10)
         self._seg_vrms = []            # (rms_lin, rms_ang) por segmento de la prueba
+        self._gt = None                # (x, y, yaw, vx, vy, wz) del ground truth (CHANGELOG #11)
+        self._gt_msgs = 0
+        self._tipped_gt = False
+        self._seg_slip = []            # (componente, razón odom, razón gt) por segmento
+        self._slip_current = {}
         self._yaw_ref_live = 0.0
         self._measuring    = False
         self._seg_log: SegmentLog = None
 
         self.create_subscription(
             Odometry, "/odom", self._odom_cb, qos_profile_sensor_data, callback_group=cbg)
+        self.create_subscription(
+            Odometry, GT_TOPIC, self._gt_cb, qos_profile_sensor_data, callback_group=cbg)
 
         # ── Logging AG ────────────────────────────────────────────────────────
         self._all_individuals: List[IndividualLog] = []
@@ -524,6 +580,13 @@ class AGMotionEvaluator(Node):
                     self._seg_log.x_real.append(self._pose.x)
                     self._seg_log.y_real.append(self._pose.y)
                     self._seg_log.yaw_real.append(self._pose.yaw)
+                    g = self._gt if self._gt is not None else (float('nan'),) * 6
+                    self._seg_log.x_gt.append(g[0])
+                    self._seg_log.y_gt.append(g[1])
+                    self._seg_log.yaw_gt.append(g[2])
+                    self._seg_log.vx_gt.append(g[3])
+                    self._seg_log.vy_gt.append(g[4])
+                    self._seg_log.wz_gt.append(g[5])
 
                 msg_e = Float64(); msg_e.data = float(err)
                 self._pub_err.publish(msg_e)
@@ -548,9 +611,23 @@ class AGMotionEvaluator(Node):
     def _get_pose(self) -> Pose2D:
         with self._lock: return self._pose.copy()
 
+    def _gt_cb(self, msg: Odometry):
+        """CHANGELOG #11 — pose y velocidad reales del chasis."""
+        q = msg.pose.pose.orientation
+        yaw = math.atan2(2*(q.w*q.z + q.x*q.y), 1 - 2*(q.y**2 + q.z**2))
+        roll = math.atan2(2*(q.w*q.x + q.y*q.z), 1 - 2*(q.x**2 + q.y**2))
+        pitch = math.asin(max(-1.0, min(1.0, 2*(q.w*q.y - q.z*q.x))))
+        t = msg.twist.twist
+        with self._lock:
+            self._gt = (msg.pose.pose.position.x, msg.pose.pose.position.y, yaw,
+                        t.linear.x, t.linear.y, t.angular.z)
+            self._gt_msgs += 1
+            # /odom solo trae yaw (roll = pitch = 0): la volcadura real se ve aquí
+            self._tipped_gt = abs(roll) > ROLL_PITCH_TOL or abs(pitch) > ROLL_PITCH_TOL
+
     def _is_tipped(self) -> bool:
         with self._lock:
-            return self._tipped
+            return self._tipped or self._tipped_gt
 
     def _get_vel_real(self):
         with self._lock: return self._vel_real
@@ -724,6 +801,7 @@ class AGMotionEvaluator(Node):
         self._reset_controller()
         self._sleep(0.15)
         self._seg_vrms = []
+        self._seg_slip = []
         done = False
         if self._tp_cli.wait_for_service(timeout_sec=2.0):
             req = SetEntityPose.Request()
@@ -816,6 +894,9 @@ class AGMotionEvaluator(Node):
         self._stop()
         itae = self._stop_itae()
         elapsed = self._now() - t0
+        # CHANGELOG #11 — razón v_real/v_cmd en régimen (odom y ground truth)
+        self._seg_slip.append(_slip_from_seg(
+            slog, "vx" if axis == "x" else "vy", abs(vx if axis == "x" else vy)))
         self._sleep(SETTLE_TIME)
 
         ok_final = ok and not aborted
@@ -859,6 +940,7 @@ class AGMotionEvaluator(Node):
         with self._lock:
             self._yaw_ref_live = goal_yaw
         self._stop_itae()
+        self._seg_slip.append(_slip_from_seg(slog, "wz", WZ_REF))   # CHANGELOG #11
 
         p       = self._get_pose()
         diff    = (goal_yaw - p.yaw + math.pi) % (2*math.pi) - math.pi
@@ -1074,8 +1156,13 @@ class AGMotionEvaluator(Node):
 
         def _battery():
             self._set_pid(kp, ki, kd)
-            return (self._run_test1()[0], self._run_test2()[0],
-                    self._run_test3()[0], self._run_test4()[0])
+            costs, slip = [], {}
+            for name, fn in (("P1", self._run_test1), ("P2", self._run_test2),
+                             ("P3", self._run_test3), ("P4", self._run_test4)):
+                costs.append(fn()[0])
+                slip[name] = self._test_slip()     # CHANGELOG #11
+            self._slip_current = slip
+            return tuple(costs)
 
         # Si _gated lanza RTFExhausted, _current_idx NO se incrementa (CHANGELOG #7).
         (c1, c2, c3, c4), rtf_mean, rtf_min, retries = self._gated(
@@ -1087,7 +1174,7 @@ class AGMotionEvaluator(Node):
             kp=kp, ki=ki, kd=kd,
             cost_p1=c1, cost_p2=c2, cost_p3=c3, cost_p4=c4, fitness=fitness,
             rtf_mean=rtf_mean, rtf_min=rtf_min, retries=retries,
-            round=self._current_round)
+            round=self._current_round, slip=self._slip_current)
         self._all_individuals.append(ilog)
         self._current_idx += 1
 
@@ -1103,13 +1190,238 @@ class AGMotionEvaluator(Node):
 
         def _battery():
             self._set_pid(kp, ki, kd)
-            _, s1 = self._run_test1(record=True)
-            _, s2 = self._run_test2(record=True)
-            _, s3 = self._run_test3(record=True)
-            _, s4 = self._run_test4(record=True)
-            return s1, s2, s3, s4
+            slip, segs = {}, []
+            for name, fn in (("P1", self._run_test1), ("P2", self._run_test2),
+                             ("P3", self._run_test3), ("P4", self._run_test4)):
+                cost, sg = fn(record=True)
+                segs.append(sg)
+                slip[name] = self._test_slip()     # CHANGELOG #11
+                self._best_costs[name] = cost
+            self._best_slip = slip
+            return tuple(segs)
+        self._best_costs = {}
         (segs1, segs2, segs3, segs4), *_ = self._gated(_battery)   # sin límite de intentos
         return segs1, segs2, segs3, segs4
+
+    def _test_slip(self) -> dict:
+        """CHANGELOG #11 — promedio por componente de las razones de los
+        segmentos de la prueba recién corrida: {"vx": {"odom":…, "gt":…}, …}."""
+        out = {}
+        for item in self._seg_slip:
+            if item is None:
+                continue
+            comp, r_odom, r_gt = item
+            d = out.setdefault(comp, {"odom": [], "gt": []})
+            d["odom"].append(r_odom)
+            if r_gt is not None:
+                d["gt"].append(r_gt)
+        return {c: {"odom": sum(v["odom"]) / len(v["odom"]),
+                    "gt": (sum(v["gt"]) / len(v["gt"])) if v["gt"] else None}
+                for c, v in out.items()}
+
+def _has_gt(seg, attr):
+    v = getattr(seg, attr, [])
+    return len(v) == len(seg.t) and any(math.isfinite(x) for x in v)
+
+
+def _slip_from_seg(seg, comp, ref):
+    """CHANGELOG #11 — razón v_real/v_cmd de un segmento, en régimen: muestras
+    con la referencia completa (|ref| = ref) y, de ellas, la 2a mitad. Devuelve
+    (comp, razón con /odom, razón con ground truth o None)."""
+    if seg is None or ref <= 0:
+        return None
+    refs, real, gt = (getattr(seg, comp + k) for k in ("_ref", "_real", "_gt"))
+    idx = [i for i, r in enumerate(refs) if abs(abs(r) - ref) < 1e-6]
+    if len(idx) < 4:
+        return None
+    idx = idx[len(idx) // 2:]
+    sgn = 1.0 if refs[idx[0]] > 0 else -1.0
+    r_odom = sum(sgn * real[i] for i in idx) / len(idx) / ref
+    g = [sgn * gt[i] for i in idx if i < len(gt) and math.isfinite(gt[i])]
+    return comp, r_odom, (sum(g) / len(g) / ref if g else None)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CHANGELOG #11 — entorno y recursos computacionales
+# ══════════════════════════════════════════════════════════════════════════════
+class _ResourceSampler:
+    """Muestrea cada 2 s de PARED la CPU y la RAM del sistema (psutil, si está)
+    y la carga media. En ROS real, Gazebo/MuJoCo corren en otros procesos: por
+    eso se mide el sistema completo además del proceso del AG."""
+
+    def __init__(self, period=2.0):
+        self.period, self.cpu, self.ram, self.load = period, [], [], []
+        self._stop = False
+        try:
+            import psutil
+            psutil.cpu_percent(None)
+            self._ps = psutil
+        except ImportError:
+            self._ps = None
+        _wall_threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while not self._stop:
+            _wall_time.sleep(self.period)
+            if self._ps is not None:
+                self.cpu.append(self._ps.cpu_percent(None))
+                self.ram.append(self._ps.virtual_memory().used / 2**30)
+            try:
+                self.load.append(os.getloadavg()[0])
+            except OSError:
+                pass
+
+    def stop(self):
+        self._stop = True
+
+
+def _cpu_model():
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or None
+
+
+def _environment(node):
+    """Simulador, modo y versiones (se guardan en el JSON)."""
+    cli = node.create_client(Empty, "/mujoco_bridge_node/reset")
+    sim = "mujoco" if cli.wait_for_service(timeout_sec=1.0) else "gazebo"
+    env = {"simulador": sim, "modo": MODO, "semilla": SEED,
+           "ros_distro": os.environ.get("ROS_DISTRO"),
+           "python": platform.python_version(), "os": platform.platform(),
+           "ground_truth_topic": GT_TOPIC}
+    try:
+        import deap
+        env["deap"] = deap.__version__
+    except Exception:
+        pass
+    if sim == "mujoco":
+        try:
+            import mujoco
+            env["mujoco"] = mujoco.__version__
+        except Exception:
+            env["mujoco"] = None
+    else:
+        try:
+            out = subprocess.run(["gz", "sim", "--versions"], capture_output=True,
+                                 text=True, timeout=10)
+            env["gazebo"] = (out.stdout or out.stderr).strip().splitlines()[-1]
+        except Exception:
+            env["gazebo"] = None
+    return env
+
+
+def _resources(node, t_wall0, t_sim0, ru0, sampler):
+    """Tiempo total de simulación y recursos usados desde t_wall0."""
+    wall = _wall_time.time() - t_wall0
+    sim_t = node._now() - t_sim0
+    ru = resource.getrusage(resource.RUSAGE_SELF)
+    ruc = resource.getrusage(resource.RUSAGE_CHILDREN)
+    n_eval = len(node._all_individuals)
+    retries = sum(i.retries for i in node._all_individuals)
+    mean = lambda v: (sum(v) / len(v)) if v else None
+    try:
+        import psutil
+        ram_total = psutil.virtual_memory().total / 2**30
+    except ImportError:
+        ram_total = None
+    return {
+        "tiempo_simulacion_s": sim_t,
+        "tiempo_pared_s": wall,
+        "rtf_global": (sim_t / wall) if wall > 0 else None,
+        "cpu_proceso_ag_s": ru.ru_utime + ru.ru_stime - ru0[0],
+        "cpu_procesos_hijos_s": ruc.ru_utime + ruc.ru_stime - ru0[1],
+        "ram_max_proceso_ag_mb": ru.ru_maxrss / 1024.0,
+        "cpu_sistema_pct_medio": mean(sampler.cpu),
+        "cpu_sistema_pct_max": max(sampler.cpu) if sampler.cpu else None,
+        "ram_sistema_max_gb": max(sampler.ram) if sampler.ram else None,
+        "carga_media_1min_max": max(sampler.load) if sampler.load else None,
+        "n_nucleos": os.cpu_count(),
+        "cpu_modelo": _cpu_model(),
+        "ram_total_gb": ram_total,
+        "evaluaciones": {
+            "validas": n_eval,
+            "repetidas_por_rtf": retries,
+            "descartadas_por_rtf": len(node._discarded),
+            "total_baterias_corridas": n_eval + retries + RTF_MAX_RETRIES * len(node._discarded),
+        },
+        "s_sim_por_evaluacion_valida": (sim_t / n_eval) if n_eval else None,
+        "s_pared_por_evaluacion_valida": (wall / n_eval) if n_eval else None,
+        "nota": ("cpu_proceso_ag_s es solo el proceso del AG; en ROS 2 el simulador "
+                 "corre aparte (ver cpu_sistema_*). En modo lockstep todo es un proceso."),
+    }
+
+
+def _log_resources(node, rec):
+    ev = rec["evaluaciones"]
+    node.get_logger().info(
+        f"Tiempo de simulación total: {rec['tiempo_simulacion_s']:.1f} s | pared: "
+        f"{rec['tiempo_pared_s']:.1f} s | RTF global: {rec['rtf_global']:.2f} | "
+        f"CPU del proceso AG: {rec['cpu_proceso_ag_s']:.1f} s")
+    node.get_logger().info(
+        f"Evaluaciones válidas: {ev['validas']} | repetidas por RTF: "
+        f"{ev['repetidas_por_rtf']} | descartadas por RTF: {ev['descartadas_por_rtf']}")
+
+
+def _individual_dict(i):
+    return {"round": i.round, "gen": i.gen, "idx": i.idx,
+            "kp": i.kp, "ki": i.ki, "kd": i.kd,
+            "cost_p1": i.cost_p1, "cost_p2": i.cost_p2,
+            "cost_p3": i.cost_p3, "cost_p4": i.cost_p4, "fitness": i.fitness,
+            "rtf_mean": i.rtf_mean, "rtf_min": i.rtf_min, "retries": i.retries,
+            "slip": i.slip}
+
+
+def _run_configs(node, t_wall0, t_sim0, ru0, sampler, env):
+    """CHANGELOG #11 — evalúa las configuraciones de CONFIGS_CSV, CONFIG_REPS
+    veces cada una (repeticiones intercaladas). Antes de cada batería espera un
+    tiempo aleatorio < CTRL_DT para variar la fase de los relojes, como ocurre
+    de forma natural en ROS 2."""
+    configs = []
+    with open(CONFIGS_CSV) as f:
+        for line in f:
+            parts = [p.strip() for p in line.split(",")]
+            if not parts or not parts[0] or parts[0].startswith("#"):
+                continue
+            try:
+                kp, ki, kd = (float(v) for v in parts[:3])
+            except ValueError:
+                continue                     # encabezado
+            name = parts[3] if len(parts) > 3 and parts[3] else f"{kp}/{ki}/{kd}"
+            configs.append((name, kp, ki, kd))
+    node.get_logger().info(
+        f"Modo configuraciones: {len(configs)} configuraciones x {CONFIG_REPS} repeticiones")
+    runs = []
+    for rep in range(CONFIG_REPS):
+        for name, kp, ki, kd in configs:
+            node._sleep(random.uniform(0.0, CTRL_DT))
+            node.evaluate([kp, ki, kd])
+            il = node._all_individuals[-1]
+            d = _individual_dict(il)
+            d.update({"config": name, "rep": rep})
+            runs.append(d)
+    rec = _resources(node, t_wall0, t_sim0, ru0, sampler)
+    sampler.stop()
+    summary = []
+    for name, kp, ki, kd in configs:
+        fits = [r["fitness"] for r in runs if r["config"] == name]
+        m = sum(fits) / len(fits)
+        sd = math.sqrt(sum((x - m) ** 2 for x in fits) / (len(fits) - 1)) if len(fits) > 1 else 0.0
+        summary.append({"config": name, "kp": kp, "ki": ki, "kd": kd,
+                        "fitness_media": m, "fitness_desv": sd, "n": len(fits)})
+    out = {"entorno": env, "recursos": rec, "config_reps": CONFIG_REPS,
+           "weights": {"P1": W1, "P2": W2, "P3": W3, "P4": W4}, "w_vel": W_VEL,
+           "resumen": summary, "corridas": runs}
+    path = os.path.abspath(OUT_CONFIGS)
+    with open(path, "w") as f:
+        json.dump(out, f, indent=2)
+    _log_resources(node, rec)
+    node.get_logger().info(f"JSON guardado en {path}")
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Gráficas (matplotlib + plotly)
@@ -1172,7 +1484,9 @@ def _build_plots(gen_logs, all_inds, segs1, segs2, segs3, segs4,
         for seg in segs1:
             if seg.t and len(seg.t) == len(seg.vx_real):
                 ax3.plot(seg.t, seg.vx_ref,  "--", lw=1.5, label=f"{seg.name} ref",  alpha=0.8)
-                ax3.plot(seg.t, seg.vx_real, "-",  lw=1.5, label=f"{seg.name} real")
+                ax3.plot(seg.t, seg.vx_real, "-",  lw=1.5, label=f"{seg.name} encoders")
+                if _has_gt(seg, "vx_gt"):   # CHANGELOG #11 — velocidad real del chasis
+                    ax3.plot(seg.t, seg.vx_gt, ":", lw=1.8, label=f"{seg.name} ground truth")
                 ax3_has_data = True
         ax3.set_title("P1 — vx"); ax3.set_xlabel("t (s)"); ax3.set_ylabel("vx (m/s)")
         if ax3_has_data: ax3.legend(fontsize=7)
@@ -1202,7 +1516,9 @@ def _build_plots(gen_logs, all_inds, segs1, segs2, segs3, segs4,
         for seg in segs4 or []:
             if seg.t and len(seg.t) == len(seg.vy_real):
                 ax10.plot(seg.t, seg.vy_ref,  "--", lw=1.5, label=f"{seg.name} ref", alpha=0.8)
-                ax10.plot(seg.t, seg.vy_real, "-",  lw=1.5, label=f"{seg.name} real")
+                ax10.plot(seg.t, seg.vy_real, "-",  lw=1.5, label=f"{seg.name} encoders")
+                if _has_gt(seg, "vy_gt"):   # CHANGELOG #11
+                    ax10.plot(seg.t, seg.vy_gt, ":", lw=1.8, label=f"{seg.name} ground truth")
                 ax10_has_data = True
         ax10.set_title("P4 — vy (lateral)"); ax10.set_xlabel("t (s)"); ax10.set_ylabel("vy (m/s)")
         if ax10_has_data: ax10.legend(fontsize=7)
@@ -1311,8 +1627,11 @@ def _build_plots(gen_logs, all_inds, segs1, segs2, segs3, segs4,
             c = COLORS[ci % len(COLORS)]
             fig.add_trace(go.Scatter(x=seg.t, y=seg.vx_ref,  name=f"{seg.name} ref",
                           line=dict(dash="dash", color=c)), row=2, col=1)
-            fig.add_trace(go.Scatter(x=seg.t, y=seg.vx_real, name=f"{seg.name} real",
+            fig.add_trace(go.Scatter(x=seg.t, y=seg.vx_real, name=f"{seg.name} encoders",
                           line=dict(color=c)), row=2, col=1)
+            if _has_gt(seg, "vx_gt"):
+                fig.add_trace(go.Scatter(x=seg.t, y=seg.vx_gt, name=f"{seg.name} ground truth",
+                              line=dict(dash="dot", color=c)), row=2, col=1)
 
         for ci, seg in enumerate(segs2 or []):
             if not seg.t or len(seg.t) != len(seg.wz_real): continue
@@ -1334,8 +1653,11 @@ def _build_plots(gen_logs, all_inds, segs1, segs2, segs3, segs4,
             c = COLORS[ci % len(COLORS)]
             fig.add_trace(go.Scatter(x=seg.t, y=seg.vy_ref,  name=f"{seg.name} ref",
                           line=dict(dash="dash", color=c)), row=5, col=2)
-            fig.add_trace(go.Scatter(x=seg.t, y=seg.vy_real, name=f"{seg.name} real",
+            fig.add_trace(go.Scatter(x=seg.t, y=seg.vy_real, name=f"{seg.name} encoders",
                           line=dict(color=c)), row=5, col=2)
+            if _has_gt(seg, "vy_gt"):
+                fig.add_trace(go.Scatter(x=seg.t, y=seg.vy_gt, name=f"{seg.name} ground truth",
+                              line=dict(dash="dot", color=c)), row=5, col=2)
 
         fig.add_trace(
             go.Scatter(x=all_kp, y=all_ki, mode="markers",
@@ -1585,7 +1907,29 @@ def main(args=None):
         time.sleep(0.05)
     node.get_logger().info("Reloj de simulación activo.")
 
+    # CHANGELOG #11 — semilla, entorno y medición de recursos
+    global SEED, CONFIGS_CSV, CONFIG_REPS
+    if os.environ.get("AG_SEED"):
+        SEED = int(os.environ["AG_SEED"])
+    if os.environ.get("AG_CONFIGS"):
+        CONFIGS_CSV = os.environ["AG_CONFIGS"]
+    if os.environ.get("AG_REPS"):
+        CONFIG_REPS = int(os.environ["AG_REPS"])
+    if SEED is not None:
+        random.seed(SEED)
+    env = _environment(node)
+    node.get_logger().info(
+        f"Simulador: {env['simulador']} | modo: {MODO} | semilla: {SEED} | "
+        f"ground truth: {GT_TOPIC}")
+    t_wall0, t_sim0 = _wall_time.time(), node._now()
+    _r, _c = resource.getrusage(resource.RUSAGE_SELF), resource.getrusage(resource.RUSAGE_CHILDREN)
+    ru0 = (_r.ru_utime + _r.ru_stime, _c.ru_utime + _c.ru_stime)
+    sampler = _ResourceSampler()
+
     try:
+        if CONFIGS_CSV:
+            _run_configs(node, t_wall0, t_sim0, ru0, sampler, env)
+            return
         toolbox = base.Toolbox()
         toolbox.register("kp", random.uniform, *KP_RANGE)
         toolbox.register("ki", random.uniform, *KI_RANGE)
@@ -1652,6 +1996,11 @@ def main(args=None):
 
         node.get_logger().info("Grabando corrida final del mejor individuo...")
         segs1, segs2, segs3, segs4 = node.record_best(best)
+        recursos = _resources(node, t_wall0, t_sim0, ru0, sampler)   # CHANGELOG #11
+        sampler.stop()
+        if node._gt_msgs == 0:
+            node.get_logger().warn(
+                f"No llegó {GT_TOPIC}: las razones 'gt' quedan en null.")
 
         def _seg_to_dict(s: SegmentLog):
             return {"name": s.name, "t": s.t,
@@ -1659,9 +2008,13 @@ def main(args=None):
                     "vx_real": s.vx_real, "vy_real": s.vy_real, "wz_real": s.wz_real,
                     "pos_err": s.pos_err,
                     "x_ref": s.x_ref, "y_ref": s.y_ref, "yaw_ref": s.yaw_ref,
-                    "x_real": s.x_real, "y_real": s.y_real, "yaw_real": s.yaw_real}
+                    "x_real": s.x_real, "y_real": s.y_real, "yaw_real": s.yaw_real,
+                    "vx_gt": s.vx_gt, "vy_gt": s.vy_gt, "wz_gt": s.wz_gt,
+                    "x_gt": s.x_gt, "y_gt": s.y_gt, "yaw_gt": s.yaw_gt}
 
         results = {
+            "entorno": env,                     # CHANGELOG #11
+            "recursos": recursos,
             "config": {
                 "pop_size": POP_SIZE, "n_gen": N_GEN,
                 "dist_x": DIST_X, "dist_y": DIST_Y, "dist_return": DIST_RETURN,
@@ -1675,9 +2028,14 @@ def main(args=None):
                 "max_rounds": MAX_ROUNDS,
                 "rtf_min": RTF_MIN, "rtf_max_retries": RTF_MAX_RETRIES,
                 "w_vel": W_VEL, "vel_rms_ref": VEL_RMS_REF, "wz_rms_ref": WZ_RMS_REF,
+                "seed": SEED, "ctrl_dt": CTRL_DT, "pos_tol": POS_TOL, "yaw_tol": YAW_TOL,
+                "cx_prob": CX_PROB, "mut_prob": MUT_PROB,
             },
             "best": {"kp": best_kp, "ki": best_ki, "kd": best_kd,
-                     "fitness": best.fitness.values[0]},
+                     "fitness": best.fitness.values[0],
+                     # CHANGELOG #11 — corrida grabada: costos y v_real/v_cmd
+                     "record_costs": node._best_costs, "slip": node._best_slip},
+            "individuals": [_individual_dict(i) for i in node._all_individuals],
             "rounds": node._round_logs,
             "discarded_rtf": node._discarded,
             "generations": [
@@ -1696,6 +2054,12 @@ def main(args=None):
         json_path = os.path.abspath(OUT_JSON)
         with open(json_path, "w") as f:
             json.dump(results, f, indent=2)
+        _log_resources(node, recursos)
+        sl = node._best_slip
+        if sl.get("P4", {}).get("vy", {}).get("gt") is not None:
+            node.get_logger().info(
+                f"v_y,real/v_y,cmd (P4, ground truth): {sl['P4']['vy']['gt']:.3f} | "
+                f"con /odom: {sl['P4']['vy']['odom']:.3f}")
         node.get_logger().info(f"JSON guardado en {json_path}")
 
         _build_plots(node._gen_logs, node._all_individuals,

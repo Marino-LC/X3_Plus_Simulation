@@ -219,6 +219,8 @@ class LockstepWorld:
         self.ag.time = self.sched.time_module()
         self.ag.threading = self.sched.threading_module()
         self.ag.RtfMonitor = _LockstepRtf
+        if hasattr(self.ag, "MODO"):          # se guarda en ag_results.json
+            self.ag.MODO = "lockstep"
         self.ag.webbrowser = types.SimpleNamespace(open=lambda *a, **k: False)
 
         self._viewer, self._realtime = None, realtime
@@ -265,6 +267,8 @@ class LockstepWorld:
         """Ejecuta ag_motion_tests.main() completo. Salidas en out_dir."""
         if seed is not None:
             random.seed(seed)
+            if hasattr(self.ag, "SEED"):
+                self.ag.SEED = seed          # main() la vuelve a aplicar y la guarda
         os.makedirs(out_dir, exist_ok=True)
         cwd = os.getcwd()
         os.chdir(out_dir)

@@ -273,6 +273,20 @@ omni_dofbot_bringup/
 
 ---
 
+## 7b. Semillas, ground truth y recursos (CHANGELOG #11)
+
+- `AG_SEED=1 ros2 run omni_dofbot_bringup ag_motion_tests.py` fija la semilla
+  (también la constante `SEED`). El protocolo pide ≥ 5 semillas por simulador.
+- El AG se suscribe a `/ground_truth/odom`. En Gazebo lo publica
+  `OdometryPublisher` vía puente; en MuJoCo, el puente de MuJoCo. Guarda la
+  velocidad real del chasis y `v_real/v_cmd` con ground truth (`"gt"`) y con
+  encoders (`"odom"`).
+- `ag_results.json` trae `entorno`, `recursos` (tiempo total de simulación,
+  CPU, RAM, evaluaciones descartadas por RTF) e `individuals`.
+- `AG_CONFIGS=config/configs_kendall.csv AG_REPS=5` evalúa una lista fija de
+  configuraciones en vez de correr el AG (`ag_configs.json`).
+- Detalles y comandos: README de la raíz, «Protocolo de comparación».
+
 ## 8. Limitaciones conocidas
 
 - La gráfica de fitness une las rondas; la 1a generación de cada ronda nueva

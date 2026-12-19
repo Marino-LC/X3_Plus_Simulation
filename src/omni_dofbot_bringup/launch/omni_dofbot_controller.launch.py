@@ -107,6 +107,15 @@ def generate_launch_description():
     # Teletransporte del AG: servicio ROS /world/<mundo>/set_entity_pose (el mismo
     # nombre que ofrece el puente de MuJoCo) -> servicio gz /world/<mundo>/set_pose.
     # Sin este puente el AG cae al respaldo con `gz service` (2 s más por prueba).
+    # Ground truth del chasis (OdometryPublisher en omni_dofbot_controllers.xacro)
+    # -> /ground_truth/odom, el mismo tópico que publica mujoco_bridge_node.
+    ground_truth_bridge = Node(
+        package='ros_gz_bridge',
+        executable='parameter_bridge',
+        arguments=['/ground_truth/odom@nav_msgs/msg/Odometry[gz.msgs.Odometry'],
+        output='screen'
+    )
+
     world_name = PythonExpression(["'", LaunchConfiguration('world'), "'.rsplit('.', 1)[0]"])
     set_pose_bridge = Node(
         package='ros_gz_bridge',
@@ -210,6 +219,7 @@ def generate_launch_description():
         spawn_entity,
         clock_bridge,
         set_pose_bridge,
+        ground_truth_bridge,
         rviz2_node,
 
         # 1. Cargar ruedas en INACTIVE (no dispara switch, no falla)
